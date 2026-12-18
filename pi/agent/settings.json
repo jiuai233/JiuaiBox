@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.7.0",
+  "lastChangelogVersion": "1.10.0",
   "theme": "prism",
   "defaultProvider": "antigravity-acp",
   "defaultModel": "gemini-4-neon",
@@ -8,30 +8,31 @@
     "openai-codex/gpt-6.1-terra": "xhigh"
   },
   "compactionModel": {
-    "model": "openai-codex/gpt-6.1-sol",
-    "thinkingLevel": "low"
+    "model": "openai-codex/gpt-6.1-terra",
+    "thinkingLevel": "medium",
+    "fast": true
   },
   "packages": [
     "npm:pi-web-access@0.48.0",
     "npm:pi-compaction-model@0.1.0",
-    "npm:@juicesharp/rpiv-todo@2.15.0",
-    "npm:@juicesharp/rpiv-ask-user-question@2.15.0",
+    "npm:@juicesharp/rpiv-todo@2.16.0",
+    "npm:@juicesharp/rpiv-ask-user-question@2.16.0",
     {
-      "source": "npm:pi-subagents@0.89.1",
+      "source": "npm:pi-subagents@0.90.0",
       "skills": [
         "!skills/council-mode/**"
       ]
     },
     "npm:pi-powerline-footer@0.22.0",
     "npm:oh-my-tps@0.3.3",
-    "npm:@pi-kaush/pi-tool-call-markers@0.3.26",
-    "git:github.com/jiuai233/pi-model-fast@0482e7af66503c08f2da166c48a3e0cfdb2d7d89",
+    "npm:@pi-kaush/pi-tool-call-markers@0.3.28",
+    "git:github.com/jiuai233/pi-model-fast@3084a5189be2f823e3ad8bd3f281f3f44ef56a1e",
     "git:github.com/jiuai233/pi-loop-compact@8cb1735b4b4fd852144ddfefc8be21c26f41d6d6",
     "git:github.com/jiuai233/pi-ws-recovery@c4529b7ef63e0096d4d0aa0eddd1dd6e0d5824b9",
     "npm:@jiuai233/pi-prompt-suggestions@1.3.1",
     "git:github.com/jiuai233/pi-read-symbol@98007e3668943b21cccd0ead7b8778c6ff292a61",
     "git:github.com/jiuai233/pi-antigravity-acp@5099821e9c1a435be4981b857843db15d7ca3d7c",
-    "git:github.com/jiuai233/pi-terminal-attention@9efa5412bf922527cfe6e3ab6709273768432ac0"
+    "git:github.com/jiuai233/pi-terminal-attention@0e67f3d661bef90a9ae9b99a9e871a7630fca884"
   ],
   "subagents": {
     "defaultModel": "openai-codex/gpt-6.1-sol",
@@ -58,8 +59,9 @@
         "fast": true
       },
       "oracle": {
+        "model": "openai-codex/gpt-6.3-astra",
         "thinking": "high",
-        "fast": true
+        "fast": false
       },
       "evidence-auditor": {
         "thinking": "high",
@@ -71,20 +73,20 @@
   "enabledModels": [
     "antigravity-acp/gemini-4-neon",
     "antigravity-acp/gemini-4-hydrogen",
+    "openai-codex/gpt-6.3-astra",
+    "openai-codex/gpt-6.2-sol",
     "openai-codex/gpt-6.1-sol",
     "openai-codex/gpt-6.1-terra",
-    "antigravity-acp/gemini-3.8-flash",
-    "antigravity-acp/gemini-4-argon",
     "antigravity-acp/gemini-4-carbon",
     "openai-codex/gpt-6.2-astra",
-    "openai-codex/gpt-6.2-sol",
     "openai-codex/gpt-6-astra",
     "xai/grok-4.7",
     "antigravity-acp/claude-opus-5-5",
+    "google-vertex/gemini-4-argon",
     "opencode-go/deepseek-v4.1-flash",
-    "google-vertex/gemini-4-argon"
+    "opencode-go/muse-ember-1.1"
   ],
-  "hideThinkingBlock": true,
+  "hideThinkingBlock": false,
   "tuiMode": "fullscreen",
   "cacheWarming": "streaming",
   "powerline": {

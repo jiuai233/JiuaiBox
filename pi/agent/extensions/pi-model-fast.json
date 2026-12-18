@@ -5,6 +5,6 @@
     "openai-codex/gpt-6-luna": true,
     "openai-codex/gpt-6.1-sol": true,
     "openai-codex/gpt-6.1-terra": true,
-    "magpie/codex/gpt-6.1-sol": true
+    "magpie/codex/gpt-6.1-sol": false
   }
 }
