@@ -8,13 +8,14 @@ const target = join(homedir(), '.pi/agent');
 const backup = join(target, 'backups', `jiuaibox-${Date.now()}`);
 const files = [
   'settings.json', 'system.md', 'AGENTS.md', 'models.json',
-  'agents/sol.md', 'agents/settings.json',
+  ...readdirSync(join(source, 'agents')).map(name => `agents/${name}`),
+  ...readdirSync(join(source, 'prompts')).map(name => `prompts/${name}`),
   'web-search.json', 'themes/prism.json',
   'extensions/subagent/config.json', 'extensions/pi-model-fast.json',
   'extensions/powerline-footer/theme.json', 'extensions/file-links.ts',
   'extensions/pi-guardrails',
   'extensions/pi-midrun-compact/config.json', 'extensions/pi-provider-service-tier.json',
-  'i-have-adhd.json', 'prompt-suggestions.json', 'desktop/custom.css',
+  'prompt-suggestions.json', 'desktop/custom.css',
   ...readdirSync(join(source, 'skills')).map(name => `skills/${name}`),
 ];
 

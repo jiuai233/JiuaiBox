@@ -13,11 +13,11 @@ bash pi/install.sh
 pi
 ```
 
-在 Pi 中运行 `/login`，登录 OpenAI Codex 等所需提供商。压缩与搜索摘要使用 `openai-codex/gpt-6.1-terra`。默认主模型为 `antigravity-acp/gemini-4-neon`；模型不可用时，通过 `/model` 选择可用模型，并同步 `settings.json` 中的主模型、子代理模型与 `enabledModels`。
+在 Pi 中运行 `/login`，登录 OpenAI Codex 等所需提供商。压缩使用 `openai-codex/gpt-6.1-sol`，搜索摘要使用 `openai-codex/gpt-6.1-terra`。默认主模型为 `antigravity-acp/gemini-4-neon`；模型不可用时，通过 `/model` 选择可用模型，并同步 `settings.json` 中的主模型、子代理模型与 `enabledModels`。
 
 ## 恢复范围
 
-- **交互与提示词**：全局沟通风格 `system.md`、工程规范 `AGENTS.md`、子代理定义 `agents/sol.md` / `agents/hydrogen.md`、高思考等级、全屏界面、隐藏思考正文；ADHD 输出模式与下一句提示词预测由插件控制。
+- **交互与提示词**：全局沟通风格 `system.md`、工程规范 `AGENTS.md`、子代理定义 `agents/sol.md` / `agents/hydrogen.md` / `agents/terra.md` / `agents/carbon.md`、斜杠模板 `prompts/grill-me.md`、高思考等级、全屏界面、隐藏思考正文；下一句提示词预测由插件控制。
 - **配色**：Prism 深色主题，粉色强调、青色链接、紫色代码与彩虹思考状态栏。
 - **插件**：搜索与网页读取、任务清单、结构化提问、子代理、压缩模型、工具循环中途压缩、状态栏、吞吐显示、工具标记、模型快速模式、WebSocket 恢复、下一句提示词预测、按名称读取代码定义的 `read_symbol`、Antigravity ACP、终端状态提醒，以及内置的 `file-links.ts` 与 `pi-guardrails` 扩展。
 - **技能**：前端设计（`frontend-design`）、无障碍（`better-accessibility`）、技术手册风格（`tech-manual-style`）、架构耦合体检（`audit-architecture-coupling`）与 OpenAI 订阅生图（`openai-subscription-image`，需 `uv` 与 `codex login`）；飞书认证与表格技能从官方源安装。
@@ -25,7 +25,7 @@ pi
 
 500k 为 Pi 本地窗口覆盖值，服务端支持范围以提供商实际限制为准。
 
-Pi 固定为 `1.6.0`；16 个插件固定至当前 npm 版本或 Git 提交，另内置 `file-links.ts` 与 `pi-guardrails` 源码扩展。`versions.json` 与 `agent/settings.json` 是安装版本清单。npm 的传递依赖仍由包管理器解析，此配置不提供完整依赖树锁定。
+Pi 固定为 `1.7.0`；15 个插件固定至当前 npm 版本或 Git 提交，另内置 `file-links.ts` 与 `pi-guardrails` 源码扩展。`versions.json` 与 `agent/settings.json` 是安装版本清单。npm 的传递依赖仍由包管理器解析，此配置不提供完整依赖树锁定。
 
 ## 认证与权限
 
@@ -58,7 +58,7 @@ bash pi/install.sh --config-only
 安装脚本使用 `~/.pi/agent/`，不读取自定义 `PI_CODING_AGENT_DIR`。若已有 Pi 与固定版本不同，脚本在写配置前停止；退出所有 Pi 会话后可安装基线版本：
 
 ```bash
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.6.0
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
 ```
 
 修改主题后通过 `/settings` → `Theme` 选择，或执行 `/reload`。第三方技能来源与许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。

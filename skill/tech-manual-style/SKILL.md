@@ -1,5 +1,6 @@
 ---
 name: tech-manual-style
+disable-model-invocation: true
 description: "技术手册风格设计系统（源自 Pi Durable 手册），含 CSS token、组件和 SVG 图表模板。用于技术文档、架构说明、讲解型网页、时序图/流程图/状态机图、PDF 手册，或用户提到“技术手册风格”“Pi 风格”时。"
 ---
 
