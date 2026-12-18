@@ -35,14 +35,14 @@ test('新电脑恢复配置、主题、固定插件与普通技能目录', t => 
   assert.equal(modelsConfig.pilink, undefined);
   const codex = modelsConfig['openai-codex'];
   for (const id of ['gpt-6.1-sol', 'gpt-6-luna']) assert.equal(codex.modelOverrides[id].contextWindow, 500000);
-  for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+  for (const id of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
     assert.equal(codex.models.find(m => m.id === id)?.contextWindow, 500000);
   }
   assert.equal(config.packages.length, 15);
   assert(config.packages.every(p => /@(?:\d+\.\d+\.\d+|[a-f0-9]{40})$/.test(p.source ?? p)));
   for (const file of [
     'system.md', 'AGENTS.md',
-    'agents/sol.md', 'agents/hydrogen.md', 'agents/terra.md', 'agents/carbon.md', 'agents/settings.json',
+    'agents/sol.md', 'agents/terra.md', 'agents/neon.md', 'agents/astra.md', 'agents/carbon.md', 'agents/grok.md', 'agents/settings.json',
     'prompts/grill-me.md', 'prompt-suggestions.json',
   ]) {
     assert.equal(readFileSync(join(agent, file), 'utf8'), readFileSync(join(root, 'agent', file), 'utf8'));
