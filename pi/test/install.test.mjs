@@ -38,7 +38,7 @@ test('新电脑恢复配置、主题、固定插件与普通技能目录', t => 
   for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
     assert.equal(codex.models.find(m => m.id === id)?.contextWindow, 500000);
   }
-  assert.equal(config.packages.length, 17);
+  assert.equal(config.packages.length, 16);
   assert(config.packages.every(p => /@(?:\d+\.\d+\.\d+|[a-f0-9]{40})$/.test(p.source ?? p)));
   for (const file of ['system.md', 'AGENTS.md', 'agents/sol.md', 'agents/settings.json', 'i-have-adhd.json', 'prompt-suggestions.json']) {
     assert.equal(readFileSync(join(agent, file), 'utf8'), readFileSync(join(root, 'agent', file), 'utf8'));
@@ -125,6 +125,6 @@ test('install.sh 包列表解析兼容对象格式与字符串格式', () => {
   const out = spawnSync('node', ['-e', pkgExpr, join(root, 'agent/settings.json')], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
   const lines = out.stdout.trim().split(/\r?\n/);
-  assert.equal(lines.length, 17);
+  assert.equal(lines.length, 16);
   assert(lines.every(line => /^(?:npm|git):/.test(line)));
 });

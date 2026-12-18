@@ -11,6 +11,7 @@ import {
   checkBashCommand,
   computeSnapshotHash,
   detectVerifyPlan,
+  evaluateToolCallGuard,
   isSourceFile,
   isVerifyCommandSatisfied,
   normalizeErrorSignature,
@@ -137,6 +138,136 @@ test("isVerifyCommandSatisfied 与 analyzeEditVolume 边界校验", () => {
   assert.match(analyzeEditVolume("src/a.ts", heavyComments, heavyComments) ?? "", /注释净增/);
   assert.equal(analyzeEditVolume("src/a.ts", heavyComments, heavyComments, heavyComments), null);
   assert.equal(analyzeEditVolume("docs/guide.md", heavyComments, heavyComments), null);
+});
+
+test("evaluateToolCallGuard 安全规则：rm/auth 硬拦、env/ssh/sudo 确认、放行 example 与 wrapper", () => {
+  const cwd = "/repo/app";
+  const home = "/fake-home/tester";
+  const guard = (toolName: string, input: Record<string, unknown>) =>
+    evaluateToolCallGuard(toolName, input, cwd, home);
+
+  // 递归 rm 一律硬拦（含包装器/子 shell/trap/find/xargs/sandbox-exec）
+  for (const cmd of [
+    "rm -rf /tmp/foo",
+    "rm -fr dist",
+    "rm -r build",
+    "rm --recursive dir",
+    "env -i rm -rf /tmp/foo",
+    "sudo rm -rf /tmp/foo",
+    "bash -c 'rm -rf /tmp/foo'",
+    "trap 'rm -rf \"$tmp\"' EXIT",
+    "find . -name '*.tmp' -exec rm -rf {} +",
+    "printf 'a\\n' | xargs rm -rf",
+    "sandbox-exec -f x.sb /bin/rm -rf /tmp/foo",
+  ]) {
+    const dec = guard("bash", { command: cmd });
+    assert.equal(dec.action, "block", `expected block for: ${cmd}`);
+    assert.match(dec.reason, /废纸篓|trash/);
+  }
+
+  // 允许移入废纸篓、单文件 rm 以及常用 wrapper（不再弹窗）
+  for (const cmd of [
+    "trash /tmp/foo",
+    "mv /tmp/foo ~/.Trash/",
+    "rm -f /tmp/lockfile",
+    "rm -- -rf",
+    "env -i HOME=/tmp/h PATH=/usr/bin:/bin bun test",
+    "env -u ELECTRON_RUN_AS_NODE apps/desktop/node_modules/.bin/electron check.cjs",
+    "nohup python3 scripts/run.py",
+    "/usr/bin/time -p ./motion-profile",
+    "xargs bunx eslint",
+    "/bin/zsh -lic 'whence -va codex; codex --version'",
+  ]) {
+    assert.equal(guard("bash", { command: cmd }).action, "allow", `expected allow for: ${cmd}`);
+  }
+
+  // auth.json 硬拦
+  assert.equal(guard("read", { path: "~/.pi/agent/auth.json" }).action, "block");
+  assert.equal(guard("bash", { command: "ls -la $HOME/.pi/agent/auth.json" }).action, "block");
+  assert.equal(guard("bash", { command: "cat /fake-home/tester/.pi/agent/auth.json" }).action, "block");
+
+  // .env 弹窗确认，example/sample/template 与代码内 process.env 放行
+  for (const [tool, input] of [
+    ["read", { path: ".env" }],
+    ["write", { path: "/repo/app/.env.production" }],
+    ["bash", { command: "awk -F= '{print $1}' .env" }],
+    ["bash", { command: "echo 'SECRET=1' > .env" }],
+    ["bash", { command: "git show origin/master:apps/web/.env.production | cut -d= -f1" }],
+    ["bash", { command: "cat ../{.env,README.md}" }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    assert.equal(guard(tool, input).action, "confirm", `expected confirm for ${tool}: ${JSON.stringify(input)}`);
+  }
+
+  for (const [tool, input] of [
+    ["read", { path: ".env.example" }],
+    ["read", { path: "/repo/app/.env.production.example" }],
+    ["read", { path: ".env.local.sample" }],
+    ["bash", { command: "tsx -e 'process.env.VCUT_DESKTOP_MODE=\"1\"; console.log(process.env.HOME)'" }],
+    ["bash", { command: "rg -n 'foo' --glob '!.env*'; git check-ignore .env" }],
+    ["bash", { command: "rg -in 'token' ../feishu-bot/{src,doc,.env.example,README.md}" }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    assert.equal(guard(tool, input).action, "allow", `expected allow for ${tool}: ${JSON.stringify(input)}`);
+  }
+
+  // ~/.ssh/* 与 sudo 弹窗确认
+  assert.equal(guard("read", { path: "~/.ssh/config" }).action, "confirm");
+  assert.equal(guard("bash", { command: "ssh -i ~/.ssh/colab_ed25519 user@host" }).action, "confirm");
+  assert.equal(guard("bash", { command: "sudo -n true" }).action, "confirm");
+});
+
+test("piGuardrails 端到端确认交互：主会话同意/拒绝与无 UI 子代理自动拦回", async () => {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any> | any>>();
+  const mockPi = {
+    on(name: string, fn: (event: any, ctx: any) => any) {
+      const list = handlers.get(name) ?? [];
+      list.push(fn);
+      handlers.set(name, list);
+    },
+    async exec() { return { stdout: "", stderr: "", code: 1, killed: false, truncated: false }; },
+  } as unknown as ExtensionAPI;
+  piGuardrails(mockPi);
+
+  let confirmAnswer = false;
+  let confirmCalls = 0;
+  const runToolCall = async (hasUI: boolean, toolName: string, input: Record<string, unknown>) => {
+    const ctx = {
+      cwd: "/repo/app",
+      hasUI,
+      isIdle: () => true,
+      ui: {
+        notify: () => {},
+        confirm: async () => { confirmCalls++; return confirmAnswer; },
+      },
+    } as unknown as ExtensionContext;
+    let res: any;
+    for (const fn of handlers.get("tool_call") ?? []) {
+      res = await fn({ type: "tool_call", toolCallId: "tc1", toolName, input }, ctx);
+    }
+    return res;
+  };
+
+  // 主会话拒绝 .env
+  confirmAnswer = false;
+  const denied = await runToolCall(true, "read", { path: ".env" });
+  assert.equal(denied?.block, true);
+  assert.equal(confirmCalls, 1);
+
+  // 主会话批准 .env
+  confirmAnswer = true;
+  const allowed = await runToolCall(true, "read", { path: ".env" });
+  assert.equal(allowed, undefined);
+  assert.equal(confirmCalls, 2);
+
+  // 子代理无 UI 访问 .env 直接拦回，不弹 confirm
+  const headless = await runToolCall(false, "read", { path: ".env" });
+  assert.equal(headless?.block, true);
+  assert.match(headless?.reason ?? "", /主会话/);
+  assert.equal(confirmCalls, 2);
+
+  // sudo rm -rf 硬拦优先，直接拒绝且不弹 confirm
+  const sudoRm = await runToolCall(true, "bash", { command: "sudo rm -rf /tmp/x" });
+  assert.equal(sudoRm?.block, true);
+  assert.equal(confirmCalls, 2);
 });
 
 test("piGuardrails 端到端状态机：bash 改未跟踪新文件触发打回、防重跑、熔断与子目录适配", async () => {

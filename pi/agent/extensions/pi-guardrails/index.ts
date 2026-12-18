@@ -3,9 +3,9 @@ import { relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   analyzeEditVolume,
-  checkBashCommand,
   computeSnapshotHash,
   detectVerifyPlan,
+  evaluateToolCallGuard,
   isSourceFile,
   isVerifyCommandSatisfied,
   normalizeErrorSignature,
@@ -89,16 +89,21 @@ export default function piGuardrails(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("tool_call", (event) => {
-    pendingInputs.set(event.toolCallId, event.input);
-    if (event.toolName === "bash") {
-      const cmd = (event.input as { command?: unknown }).command;
-      const reason = typeof cmd === "string" ? checkBashCommand(cmd) : null;
-      if (reason) {
-        pendingInputs.delete(event.toolCallId);
-        return { block: true, reason };
+  pi.on("tool_call", async (event, ctx) => {
+    const decision = evaluateToolCallGuard(event.toolName, event.input, ctx.cwd);
+    if (decision.action === "block") {
+      return { block: true, reason: decision.reason };
+    }
+    if (decision.action === "confirm") {
+      if (!ctx.hasUI) {
+        return { block: true, reason: `${decision.message}（无交互确认界面，请汇报给主会话由用户确认）` };
+      }
+      const approved = await ctx.ui.confirm(decision.title, decision.message);
+      if (!approved) {
+        return { block: true, reason: decision.reason };
       }
     }
+    pendingInputs.set(event.toolCallId, event.input);
   });
 
   pi.on("tool_execution_end", async (event, ctx) => {

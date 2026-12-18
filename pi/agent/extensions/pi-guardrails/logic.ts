@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { extname, posix, resolve } from "node:path";
+
+export type ToolCallDecision =
+  | { action: "allow" }
+  | { action: "block"; reason: string }
+  | { action: "confirm"; title: string; message: string; reason: string };
 
 const SOURCE_EXTENSIONS = new Set([
   ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".css", ".html", ".json",
@@ -10,6 +16,10 @@ const COMMIT_SUBJECT_RE = /^(feat|fix|docs|style|refactor|perf|test|build|ci|cho
 const HAN_RE = /[\u4e00-\u9fff]/;
 const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t"]);
 const ENV_ARG_FLAGS = new Set(["-u", "-C", "-S"]);
+const SANDBOX_ARG_FLAGS = new Set(["-f", "-p", "-n", "-D"]);
+const XARGS_ARG_FLAGS = new Set(["-I", "-L", "-n", "-P", "-s", "-E", "-a", "-d", "-J", "-R", "-S"]);
+const ENV_TEMPLATE_SUFFIXES = [".example", ".sample", ".template"];
+const PATH_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls", "read_symbol"]);
 
 function extractSubst(src: string, start: number): { inner: string; end: number } {
   let depth = 1, i = start;
@@ -30,11 +40,17 @@ function readBacktick(src: string, start: number): { inner: string; end: number 
   return { inner: src.slice(start, j), end: Math.min(src.length, j + 1) };
 }
 
-function parseShellPipelines(script: string): { pipelines: string[][][]; nested: string[] } {
-  const pipelines: string[][][] = [], nested: string[] = [], heredocs: { delim: string; stripTabs: boolean }[] = [];
-  let curPipe: string[][] = [], curCmd: string[] = [], tok = "", hasTok = false, i = 0;
-  const pushTok = () => { if (hasTok) { curCmd.push(tok); tok = ""; hasTok = false; } };
-  const pushCmd = () => { pushTok(); if (curCmd.length) { curPipe.push(curCmd); curCmd = []; } };
+function parseShellPipelines(script: string): { pipelines: string[][][]; nested: string[]; redirects: string[] } {
+  const pipelines: string[][][] = [], nested: string[] = [], redirects: string[] = [];
+  const heredocs: { delim: string; stripTabs: boolean }[] = [];
+  let curPipe: string[][] = [], curCmd: string[] = [], tok = "", hasTok = false, expectRedirect = false, i = 0;
+  const pushTok = () => {
+    if (!hasTok) return;
+    if (expectRedirect) { redirects.push(tok); expectRedirect = false; }
+    else curCmd.push(tok);
+    tok = ""; hasTok = false;
+  };
+  const pushCmd = () => { pushTok(); expectRedirect = false; if (curCmd.length) { curPipe.push(curCmd); curCmd = []; } };
   const pushPipe = () => { pushCmd(); if (curPipe.length) { pipelines.push(curPipe); curPipe = []; } };
 
   while (i < script.length) {
@@ -74,9 +90,16 @@ function parseShellPipelines(script: string): { pipelines: string[][][]; nested:
       }
       if (delim) heredocs.push({ delim, stripTabs });
     } else if ((ch === "&" && script[i + 1] === ">") || ((ch === ">" || ch === "<") && script[i + 1] === "&")) {
-      pushTok(); i += 2 + (script[i + 2] === ">" ? 1 : 0);
+      pushTok();
+      const isAmpRedirect = ch === "&" && script[i + 1] === ">";
+      i += 2 + (script[i + 2] === ">" ? 1 : 0);
+      if (isAmpRedirect) expectRedirect = true;
     } else if (ch === ">" || ch === "<") {
-      pushTok(); i += script[i + 1] === ch ? 2 : 1;
+      if (hasTok && /^\d+$/.test(tok)) { tok = ""; hasTok = false; }
+      else pushTok();
+      const isHereString = ch === "<" && script[i + 1] === "<" && script[i + 2] === "<";
+      i += isHereString ? 3 : script[i + 1] === ch ? 2 : 1;
+      if (!isHereString) expectRedirect = true;
     } else if (ch === "\n") {
       pushPipe(); i++;
       while (heredocs.length > 0 && i < script.length) {
@@ -95,20 +118,26 @@ function parseShellPipelines(script: string): { pipelines: string[][][]; nested:
     else { hasTok = true; tok += ch; i++; }
   }
   pushPipe();
-  return { pipelines, nested };
+  return { pipelines, nested, redirects };
 }
 
-function unwrapCommand(tokens: string[]): string[] {
+function unwrapCommand(tokens: string[]): { tokens: string[]; usedSudo: boolean } {
   let i = 0;
+  let usedSudo = false;
   while (i < tokens.length) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) { i++; continue; }
     const base = posix.basename(tokens[i]);
-    if (["command", "nohup", "time", "env", "sudo"].includes(base)) {
+    if (["command", "nohup", "time", "env", "sudo", "sandbox-exec"].includes(base)) {
+      if (base === "sudo") usedSudo = true;
       i++;
       while (i < tokens.length) {
         const t = tokens[i];
         if (t === "--") { i++; break; }
-        if ((base === "sudo" && SUDO_ARG_FLAGS.has(t)) || (base === "env" && ENV_ARG_FLAGS.has(t))) { i += 2; continue; }
+        if (
+          (base === "sudo" && SUDO_ARG_FLAGS.has(t)) ||
+          (base === "env" && ENV_ARG_FLAGS.has(t)) ||
+          (base === "sandbox-exec" && SANDBOX_ARG_FLAGS.has(t))
+        ) { i += 2; continue; }
         if (t.startsWith("-") || (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t))) { i++; continue; }
         break;
       }
@@ -116,7 +145,7 @@ function unwrapCommand(tokens: string[]): string[] {
     }
     break;
   }
-  return tokens.slice(i);
+  return { tokens: tokens.slice(i), usedSudo };
 }
 
 function checkGitTokens(args: string[]): string | null {
@@ -170,59 +199,214 @@ function checkGitTokens(args: string[]): string | null {
   return null;
 }
 
-export function checkBashCommand(command: string, depth = 0): string | null {
-  if (!command.trim() || depth > 4) return null;
-  const { pipelines, nested } = parseShellPipelines(command);
-  for (const pipeline of pipelines) {
-    let sawFind = false;
-    for (const rawTokens of pipeline) {
-      const tokens = unwrapCommand(rawTokens);
-      if (!tokens.length) continue;
-      const bin = posix.basename(tokens[0]), args = tokens.slice(1);
-      if (bin === "sh" || bin === "bash" || bin === "zsh") {
-        const cIdx = args.findIndex((a) => a === "-c" || /^-[a-zA-Z]*c$/.test(a));
-        if (cIdx !== -1 && args[cIdx + 1]) {
-          const err = checkBashCommand(args[cIdx + 1], depth + 1);
-          if (err) return err;
-        }
-      }
-      if (bin === "git") { const err = checkGitTokens(args); if (err) return err; }
-      if (bin === "killall") return "禁止使用 killall 模糊杀进程，请按启动时记录的 PID 精准 kill。";
-      if (bin === "pkill") {
-        for (const a of args) {
-          if (a === "--") break;
-          if (a === "-f" || a === "--full" || (/^-[a-zA-Z0-9]{2,}$/.test(a) && !/^-(g|G|P|s|t|u|U|F)/.test(a) && a.includes("f"))) {
-            return "禁止使用 pkill -f 模糊杀进程，请按启动时记录的 PID 精准 kill。";
-          }
-        }
-      }
-      if (bin === "grep" || bin === "egrep") {
-        for (let i = 0; i < args.length; i++) {
-          const a = args[i];
-          if (a === "--") break;
-          if (["-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file"].includes(a)) { i++; continue; }
-          if (a === "-r" || a === "-R" || a === "--recursive" || a === "--dereference-recursive" || (/^-[a-zA-Z]{2,}$/.test(a) && /[rR]/.test(a))) {
-            return "禁止使用递归 grep 搜索代码，请改用 rg。";
-          }
-        }
-      }
-      if (bin === "find") sawFind = true;
-      if (sawFind && bin === "xargs") {
-        let target = "echo";
-        for (let i = 0; i < args.length; i++) {
-          const a = args[i];
-          if (a === "--") { target = args[i + 1] ? posix.basename(args[i + 1]) : "echo"; break; }
-          if (["-I", "-L", "-n", "-P", "-s", "-E", "-a", "-d"].includes(a)) { i++; continue; }
-          if (!a.startsWith("-")) { target = posix.basename(a); break; }
-        }
-        if (target === "grep" || target === "egrep" || target === "fgrep") {
-          return "禁止使用 find | xargs grep 搜索代码，请改用 rg。";
-        }
+function isRecursiveRm(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (a === "--recursive" || (a.startsWith("-") && !a.startsWith("--") && a.length > 1 && /[rR]/.test(a.slice(1)))) return true;
+  }
+  return false;
+}
+
+function expandHomeToken(raw: string, homeDir: string): string {
+  if (raw === "~" || raw === "$HOME" || raw === "${HOME}") return homeDir;
+  if (raw.startsWith("~/")) return `${homeDir}${raw.slice(1)}`;
+  if (raw.startsWith("$HOME/")) return `${homeDir}${raw.slice(5)}`;
+  if (raw.startsWith("${HOME}/")) return `${homeDir}${raw.slice(7)}`;
+  return raw;
+}
+
+function expandSimpleBraces(token: string): string[] {
+  const open = token.indexOf("{"), close = open === -1 ? -1 : token.indexOf("}", open + 1);
+  if (open === -1 || close === -1) return [token];
+  const inner = token.slice(open + 1, close);
+  if (!inner.includes(",") || inner.includes("{")) return [token];
+  return inner.split(",").map((part) => `${token.slice(0, open)}${part}${token.slice(close + 1)}`);
+}
+
+function isProtectedEnvBasename(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (lower === ".env" || lower.startsWith(".env.")) && !ENV_TEMPLATE_SUFFIXES.some((s) => lower.endsWith(s));
+}
+
+function truncatePreview(text: string, max = 200): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+export function classifySensitivePath(
+  rawPath: string,
+  cwd: string,
+  homeDir = homedir(),
+  opts?: { skipEnv?: boolean },
+): ToolCallDecision {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\n")) return { action: "allow" };
+
+  const expanded = expandHomeToken(trimmed, homeDir);
+  const absPath = resolve(cwd, expanded).toLowerCase();
+  if (absPath === resolve(homeDir, ".pi/agent/auth.json").toLowerCase()) {
+    return { action: "block", reason: "禁止访问 ~/.pi/agent/auth.json 认证凭证文件。" };
+  }
+  const sshDir = resolve(homeDir, ".ssh").toLowerCase();
+  if (absPath === sshDir || absPath.startsWith(`${sshDir}/`)) {
+    return { action: "confirm", title: "确认访问 SSH 敏感路径", message: `即将访问：${truncatePreview(trimmed)}`, reason: `用户拒绝访问 SSH 敏感路径：${trimmed}` };
+  }
+  if (!opts?.skipEnv && isProtectedEnvBasename(posix.basename(expanded))) {
+    return { action: "confirm", title: "确认访问 .env 文件", message: `即将访问：${truncatePreview(trimmed)}`, reason: `用户拒绝访问 .env 文件：${trimmed}` };
+  }
+  return { action: "allow" };
+}
+
+function extractBashPathCandidates(token: string, bin: string): string[] {
+  if (!token || token.includes("\n")) return [];
+  const results: string[] = [];
+  const push = (val: string) => { for (const item of expandSimpleBraces(val)) if (item) results.push(item); };
+  push(token);
+  const eqIdx = token.indexOf("=");
+  if (eqIdx > 0 && eqIdx < token.length - 1 && !/^https?:\/\//.test(token)) push(token.slice(eqIdx + 1));
+  if (bin === "git" && token.includes(":") && !/^[a-zA-Z]+:\/\//.test(token)) {
+    const colonIdx = token.lastIndexOf(":");
+    if (colonIdx > 0 && colonIdx < token.length - 1) push(token.slice(colonIdx + 1));
+  }
+  return results;
+}
+
+function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, homeDir: string, depth: number): ToolCallDecision {
+  const { tokens, usedSudo } = unwrapCommand(rawTokens);
+  if (!tokens.length) return { action: "allow" };
+  let pendingConfirm: ToolCallDecision | null = usedSudo
+    ? { action: "confirm", title: "确认执行 sudo 命令", message: `即将执行：${truncatePreview(rawTokens.join(" "))}`, reason: "用户拒绝执行 sudo 命令。" }
+    : null;
+  const merge = (next: ToolCallDecision): ToolCallDecision | null => {
+    if (next.action === "block") return next;
+    if (next.action === "confirm" && !pendingConfirm) pendingConfirm = next;
+    return null;
+  };
+
+  const bin = posix.basename(tokens[0]), args = tokens.slice(1);
+  if (bin === "rm" && isRecursiveRm(args)) {
+    return { action: "block", reason: "禁止使用 rm 递归永久删除，如需删除请移入废纸篓（如 trash <路径> 或 mv <路径> ~/.Trash/）。" };
+  }
+  if (bin === "sh" || bin === "bash" || bin === "zsh") {
+    const cIdx = args.findIndex((a) => a === "-c" || /^-[a-zA-Z]*c$/.test(a));
+    if (cIdx !== -1 && args[cIdx + 1]) {
+      const blocked = merge(evaluateBashCommand(args[cIdx + 1], cwd, homeDir, depth + 1));
+      if (blocked) return blocked;
+    }
+  }
+  if (bin === "trap" && args[0] && !args[0].startsWith("-")) {
+    const blocked = merge(evaluateBashCommand(args[0], cwd, homeDir, depth + 1));
+    if (blocked) return blocked;
+  }
+  if (bin === "git") { const err = checkGitTokens(args); if (err) return { action: "block", reason: err }; }
+  if (bin === "killall") return { action: "block", reason: "禁止使用 killall 模糊杀进程，请按启动时记录的 PID 精准 kill。" };
+  if (bin === "pkill") {
+    for (const a of args) {
+      if (a === "--") break;
+      if (a === "-f" || a === "--full" || (/^-[a-zA-Z0-9]{2,}$/.test(a) && !/^-(g|G|P|s|t|u|U|F)/.test(a) && a.includes("f"))) {
+        return { action: "block", reason: "禁止使用 pkill -f 模糊杀进程，请按启动时记录的 PID 精准 kill。" };
       }
     }
   }
-  for (const sub of nested) { const err = checkBashCommand(sub, depth + 1); if (err) return err; }
-  return null;
+  if (bin === "grep" || bin === "egrep") {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "--") break;
+      if (["-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file"].includes(a)) { i++; continue; }
+      if (a === "-r" || a === "-R" || a === "--recursive" || a === "--dereference-recursive" || (/^-[a-zA-Z]{2,}$/.test(a) && /[rR]/.test(a))) {
+        return { action: "block", reason: "禁止使用递归 grep 搜索代码，请改用 rg。" };
+      }
+    }
+  }
+  if (bin === "find") {
+    for (let i = 0; i < args.length; i++) {
+      if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[i])) {
+        const execTokens: string[] = [];
+        let j = i + 1;
+        while (j < args.length && args[j] !== ";" && args[j] !== "+") execTokens.push(args[j++]);
+        if (execTokens.length > 0) {
+          const blocked = merge(checkCommandTokens(execTokens, false, cwd, homeDir, depth + 1));
+          if (blocked) return blocked;
+        }
+        i = j;
+      }
+    }
+  }
+  if (bin === "xargs") {
+    let idx = 0;
+    while (idx < args.length) {
+      const a = args[idx];
+      if (a === "--") { idx++; break; }
+      if (XARGS_ARG_FLAGS.has(a)) { idx += 2; continue; }
+      if (a.startsWith("-")) { idx++; continue; }
+      break;
+    }
+    const targetTokens = idx < args.length ? args.slice(idx) : [];
+    const target = targetTokens[0] ? posix.basename(targetTokens[0]) : "echo";
+    if (sawFind && (target === "grep" || target === "egrep" || target === "fgrep")) {
+      return { action: "block", reason: "禁止使用 find | xargs grep 搜索代码，请改用 rg。" };
+    }
+    if (targetTokens.length > 0) {
+      const blocked = merge(checkCommandTokens(targetTokens, false, cwd, homeDir, depth + 1));
+      if (blocked) return blocked;
+    }
+  }
+
+  if (bin !== "echo" && bin !== "printf") {
+    const isGitCheckIgnore = bin === "git" && args.includes("check-ignore");
+    const isSearchBin = bin === "rg" || bin === "grep" || bin === "egrep";
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i], prev = i > 0 ? args[i - 1] : "";
+      const skipEnv = isGitCheckIgnore || (isSearchBin && (
+        ["--glob", "-g", "-e", "--regexp"].includes(prev) || /^(--glob|-g|--regexp)=/.test(arg)
+      ));
+      for (const candidate of extractBashPathCandidates(arg, bin)) {
+        if (candidate.startsWith("-") && !candidate.includes("/")) continue;
+        const blocked = merge(classifySensitivePath(candidate, cwd, homeDir, { skipEnv }));
+        if (blocked) return blocked;
+      }
+    }
+  }
+  return pendingConfirm ?? { action: "allow" };
+}
+
+export function evaluateBashCommand(command: string, cwd = process.cwd(), homeDir = homedir(), depth = 0): ToolCallDecision {
+  if (!command.trim() || depth > 4) return { action: "allow" };
+  const { pipelines, nested, redirects } = parseShellPipelines(command);
+  let pendingConfirm: ToolCallDecision | null = null;
+  const merge = (d: ToolCallDecision): ToolCallDecision | null => {
+    if (d.action === "block") return d;
+    if (d.action === "confirm" && !pendingConfirm) pendingConfirm = d;
+    return null;
+  };
+  for (const pipeline of pipelines) {
+    let sawFind = false;
+    for (const rawTokens of pipeline) {
+      const blocked = merge(checkCommandTokens(rawTokens, sawFind, cwd, homeDir, depth));
+      if (blocked) return blocked;
+      const { tokens } = unwrapCommand(rawTokens);
+      if (tokens[0] && posix.basename(tokens[0]) === "find") sawFind = true;
+    }
+  }
+  for (const redir of redirects) {
+    const blocked = merge(classifySensitivePath(redir, cwd, homeDir));
+    if (blocked) return blocked;
+  }
+  for (const sub of nested) {
+    const blocked = merge(evaluateBashCommand(sub, cwd, homeDir, depth + 1));
+    if (blocked) return blocked;
+  }
+  return pendingConfirm ?? { action: "allow" };
+}
+
+export function checkBashCommand(command: string, depth = 0): string | null {
+  const dec = evaluateBashCommand(command, process.cwd(), homedir(), depth);
+  return dec.action === "block" ? dec.reason : null;
+}
+
+export function evaluateToolCallGuard(toolName: string, input: Record<string, unknown>, cwd: string, homeDir = homedir()): ToolCallDecision {
+  if (toolName === "bash") return evaluateBashCommand(typeof input.command === "string" ? input.command : "", cwd, homeDir);
+  if (PATH_TOOLS.has(toolName) && typeof input.path === "string") return classifySensitivePath(input.path, cwd, homeDir);
+  return { action: "allow" };
 }
 
 export function isSourceFile(filePath: string): boolean {

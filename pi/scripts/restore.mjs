@@ -10,7 +10,6 @@ const files = [
   'settings.json', 'system.md', 'AGENTS.md', 'models.json',
   'agents/sol.md', 'agents/settings.json',
   'web-search.json', 'themes/prism.json',
-  'extensions/pi-permission-system/config.json',
   'extensions/subagent/config.json', 'extensions/pi-model-fast.json',
   'extensions/powerline-footer/theme.json', 'extensions/file-links.ts',
   'extensions/pi-guardrails',
