@@ -1,11 +1,14 @@
 {
-  "lastChangelogVersion": "1.6.0",
+  "lastChangelogVersion": "1.7.0",
   "theme": "prism",
   "defaultProvider": "antigravity-acp",
   "defaultModel": "gemini-4-neon",
   "defaultThinkingLevel": "high",
+  "modelThinkingLevels": {
+    "openai-codex/gpt-6.1-terra": "xhigh"
+  },
   "compactionModel": {
-    "model": "openai-codex/gpt-6.1-terra",
+    "model": "openai-codex/gpt-6.1-sol",
     "thinkingLevel": "low"
   },
   "packages": [
@@ -22,16 +25,12 @@
     "npm:pi-powerline-footer@0.22.0",
     "npm:oh-my-tps@0.3.3",
     "npm:@pi-kaush/pi-tool-call-markers@0.3.26",
-    {
-      "source": "git:github.com/ayghri/i-have-adhd@1ecea1993b7fce257ffbd686c070948b5e07eda6",
-      "skills": []
-    },
     "git:github.com/jiuai233/pi-model-fast@0482e7af66503c08f2da166c48a3e0cfdb2d7d89",
     "git:github.com/jiuai233/pi-loop-compact@8cb1735b4b4fd852144ddfefc8be21c26f41d6d6",
     "git:github.com/jiuai233/pi-ws-recovery@c4529b7ef63e0096d4d0aa0eddd1dd6e0d5824b9",
     "npm:@jiuai233/pi-prompt-suggestions@1.3.1",
     "git:github.com/jiuai233/pi-read-symbol@98007e3668943b21cccd0ead7b8778c6ff292a61",
-    "git:github.com/jiuai233/pi-antigravity-acp@34c96a9a6683ce102c859393ef8ba7e47f2c6200",
+    "git:github.com/jiuai233/pi-antigravity-acp@5099821e9c1a435be4981b857843db15d7ca3d7c",
     "git:github.com/jiuai233/pi-terminal-attention@9efa5412bf922527cfe6e3ab6709273768432ac0"
   ],
   "subagents": {
@@ -82,16 +81,22 @@
     "openai-codex/gpt-6-astra",
     "xai/grok-4.7",
     "antigravity-acp/claude-opus-5-5",
-    "opencode-go/deepseek-v4.1-flash"
+    "opencode-go/deepseek-v4.1-flash",
+    "google-vertex/gemini-4-argon"
   ],
   "hideThinkingBlock": true,
   "tuiMode": "fullscreen",
-  "showCacheMissNotices": true,
   "cacheWarming": "streaming",
   "powerline": {
     "cache_read": {
       "format": "session-request"
     }
   },
-  "defaultProjectTrust": "always"
+  "defaultProjectTrust": "always",
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  }
 }

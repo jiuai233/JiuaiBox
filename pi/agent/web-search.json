@@ -1,5 +1,5 @@
 {
-  "allowBrowserCookies": true,
+  "allowBrowserCookies": false,
   "provider": "all",
   "workflow": "auto-summary",
   "summaryModel": "openai-codex/gpt-6.1-terra:low",
