@@ -19,7 +19,6 @@
         "!skills/council-mode/**"
       ]
     },
-    "npm:@gotgenes/pi-permission-system@42.2.0",
     "npm:pi-powerline-footer@0.22.0",
     "npm:oh-my-tps@0.3.3",
     "npm:@pi-kaush/pi-tool-call-markers@0.3.26",
