@@ -1,17 +1,29 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { extname, posix, resolve } from "node:path";
+import { posix, resolve } from "node:path";
+
+export {
+  analyzeEditVolume,
+  computeSnapshotHash,
+  detectVerifyPlan,
+  isSourceFile,
+  isVerifyCommandSatisfied,
+  normalizeErrorSignature,
+  parseGitStatusPorcelain,
+} from "./verify.ts";
 
 export type ToolCallDecision =
   | { action: "allow" }
   | { action: "block"; reason: string }
   | { action: "confirm"; title: string; message: string; reason: string };
 
-const SOURCE_EXTENSIONS = new Set([
-  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".css", ".html", ".json",
-]);
-const DOC_EXTENSIONS = new Set([".md", ".markdown", ".mdx", ".txt", ".rst"]);
+export interface GitPushTarget {
+  url: string | null;
+  branch: string | null;
+}
+
+export type GitPushResolver = (repoDir: string, remoteArg?: string) => GitPushTarget;
+
 const COMMIT_SUBJECT_RE = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)：(\S.*)$/;
 const HAN_RE = /[\u4e00-\u9fff]/;
 const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t"]);
@@ -20,6 +32,7 @@ const SANDBOX_ARG_FLAGS = new Set(["-f", "-p", "-n", "-D"]);
 const XARGS_ARG_FLAGS = new Set(["-I", "-L", "-n", "-P", "-s", "-E", "-a", "-d", "-J", "-R", "-S"]);
 const ENV_TEMPLATE_SUFFIXES = [".example", ".sample", ".template"];
 const PATH_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls", "read_symbol"]);
+const CONFIRM_PUSH_HOSTS = ["codeup.aliyun.com"];
 
 function extractSubst(src: string, start: number): { inner: string; end: number } {
   let depth = 1, i = start;
@@ -148,10 +161,64 @@ function unwrapCommand(tokens: string[]): { tokens: string[]; usedSudo: boolean 
   return { tokens: tokens.slice(i), usedSudo };
 }
 
-function checkGitTokens(args: string[]): string | null {
+function runGitReadOnly(repoDir: string, gitArgs: string[]): string | null {
+  try {
+    const out = execFileSync("git", ["-C", repoDir, ...gitArgs], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveLocalGitPushTarget(repoDir: string, remoteArg?: string): GitPushTarget {
+  const curBranch = runGitReadOnly(repoDir, ["symbolic-ref", "--short", "HEAD"])
+    ?? runGitReadOnly(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  let url: string | null = null;
+  if (remoteArg && (/:\/\//.test(remoteArg) || /^[^/\s]+@[^/\s]+:/.test(remoteArg))) {
+    url = remoteArg;
+  } else {
+    const remote = remoteArg
+      ?? (curBranch ? runGitReadOnly(repoDir, ["config", "--get", `branch.${curBranch}.remote`]) : null)
+      ?? "origin";
+    url = runGitReadOnly(repoDir, ["remote", "get-url", "--push", remote])
+      ?? runGitReadOnly(repoDir, ["remote", "get-url", remote]);
+  }
+  const pushRef = runGitReadOnly(repoDir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"]);
+  const branch = pushRef ? pushRef.replace(/^[^/]+\//, "") : curBranch;
+  return { url, branch };
+}
+
+function isConfirmPushUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return CONFIRM_PUSH_HOSTS.some((host) => lower.includes(host));
+}
+
+function checkGitTokens(
+  args: string[],
+  rawTokens: string[],
+  cwd: string,
+  homeDir: string,
+  resolveGitPush: GitPushResolver,
+): ToolCallDecision {
   let i = 0;
+  let repoDir = cwd;
   while (i < args.length && args[i].startsWith("-")) {
-    i += ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(args[i]) ? 2 : 1;
+    const flag = args[i];
+    if (flag === "-C" && i + 1 < args.length) {
+      repoDir = resolve(repoDir, expandHomeToken(args[i + 1], homeDir));
+      i += 2;
+      continue;
+    }
+    if (flag.startsWith("-C") && flag.length > 2) {
+      repoDir = resolve(repoDir, expandHomeToken(flag.slice(2), homeDir));
+      i += 1;
+      continue;
+    }
+    i += ["-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(flag) ? 2 : 1;
   }
   const sub = args[i], rest = args.slice(i + 1);
   if (sub === "commit") {
@@ -159,44 +226,55 @@ function checkGitTokens(args: string[]): string | null {
     for (let j = 0; j < rest.length; j++) {
       const a = rest[j];
       if (a === "--") break;
-      if (a === "--no-verify" || a === "-n") return "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。";
+      if (a === "--no-verify" || a === "-n") return { action: "block", reason: "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。" };
       if (["-F", "--file", "-c", "-C", "-t", "--author", "--date", "--cleanup", "--pathspec-from-file"].includes(a)) { j++; continue; }
       if (a === "-m" || a === "--message" || /^-[a-zA-Z]*m$/.test(a)) {
-        if (a !== "--message" && a.length > 2 && a.slice(1, -1).includes("n")) return "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。";
+        if (a !== "--message" && a.length > 2 && a.slice(1, -1).includes("n")) return { action: "block", reason: "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。" };
         if (j + 1 < rest.length) messages.push(rest[++j]);
       } else if (a.startsWith("--message=")) messages.push(a.slice(10));
       else if (a.startsWith("-m") && a.length > 2) messages.push(a.slice(2));
       else if (/^-[a-zA-Z]{2,}$/.test(a) && !/^-(F|c|C|t|S|u)/.test(a) && a.includes("n")) {
-        return "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。";
+        return { action: "block", reason: "禁止使用 --no-verify 或 -n 绕过 Git 提交检查。" };
       }
     }
     const msg = messages[0];
     if (msg && !/^\$(?:\(|[A-Za-z_{])|^`/.test(msg)) {
       const m = COMMIT_SUBJECT_RE.exec(msg.split(/\r?\n/, 1)[0]);
       if (!m || !HAN_RE.test(m[2])) {
-        return "Git 提交信息格式不合规：需匹配「类型：中文描述」（全角冒号、无 scope，且描述包含中文）。";
+        return { action: "block", reason: "Git 提交信息格式不合规：需匹配「类型：中文描述」（全角冒号、无 scope，且描述包含中文）。" };
       }
     }
   } else if (sub === "push") {
-    let hasRepo = false, endFlags = false;
+    let repoFlag: string | undefined, endFlags = false;
     const pos: string[] = [];
     for (let j = 0; j < rest.length; j++) {
       const a = rest[j];
       if (!endFlags && a === "--") { endFlags = true; continue; }
       if (!endFlags && a.startsWith("-")) {
-        if (a === "--repo" || a.startsWith("--repo=")) hasRepo = true;
-        if (["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(a)) j++;
+        if (a === "-n" || a === "--dry-run" || (/^-[a-zA-Z]{2,}$/.test(a) && !a.startsWith("-o") && a.includes("n"))) {
+          return { action: "allow" };
+        }
+        if (a.startsWith("--repo=")) { repoFlag = a.slice(7); continue; }
+        if (a === "--repo" && j + 1 < rest.length) { repoFlag = rest[++j]; continue; }
+        if (["-o", "--push-option", "--receive-pack", "--exec"].includes(a)) { j++; continue; }
         continue;
       }
       pos.push(a);
     }
-    for (const spec of pos.slice(hasRepo ? 0 : 1)) {
-      const clean = spec.replace(/^\+/, "");
-      const dst = (clean.includes(":") ? clean.slice(clean.indexOf(":") + 1) : clean).replace(/^refs\/heads\//, "");
-      if (dst === "main" || dst === "master") return `禁止直接推送到 ${dst} 主干分支，请推送到功能或修复分支。`;
+    const remoteArg = repoFlag ?? pos[0];
+    const refspecs = repoFlag ? pos : pos.slice(1);
+    const target = resolveGitPush(repoDir, remoteArg);
+    if (target.url && isConfirmPushUrl(target.url)) {
+      const refText = refspecs.length > 0 ? refspecs.join(" ") : (target.branch ?? "当前分支");
+      return {
+        action: "confirm",
+        title: "确认推送到 Codeup",
+        message: `目标仓库：${target.url}\n推送分支：${refText}\n命令：${truncatePreview(rawTokens.join(" "))}`,
+        reason: `用户拒绝推送到 Codeup 仓库：${target.url}`,
+      };
     }
   }
-  return null;
+  return { action: "allow" };
 }
 
 function isRecursiveRm(args: string[]): boolean {
@@ -270,7 +348,14 @@ function extractBashPathCandidates(token: string, bin: string): string[] {
   return results;
 }
 
-function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, homeDir: string, depth: number): ToolCallDecision {
+function checkCommandTokens(
+  rawTokens: string[],
+  sawFind: boolean,
+  cwd: string,
+  homeDir: string,
+  depth: number,
+  resolveGitPush: GitPushResolver,
+): ToolCallDecision {
   const { tokens, usedSudo } = unwrapCommand(rawTokens);
   if (!tokens.length) return { action: "allow" };
   let pendingConfirm: ToolCallDecision | null = usedSudo
@@ -289,15 +374,18 @@ function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, 
   if (bin === "sh" || bin === "bash" || bin === "zsh") {
     const cIdx = args.findIndex((a) => a === "-c" || /^-[a-zA-Z]*c$/.test(a));
     if (cIdx !== -1 && args[cIdx + 1]) {
-      const blocked = merge(evaluateBashCommand(args[cIdx + 1], cwd, homeDir, depth + 1));
+      const blocked = merge(evaluateBashCommand(args[cIdx + 1], cwd, homeDir, depth + 1, resolveGitPush));
       if (blocked) return blocked;
     }
   }
   if (bin === "trap" && args[0] && !args[0].startsWith("-")) {
-    const blocked = merge(evaluateBashCommand(args[0], cwd, homeDir, depth + 1));
+    const blocked = merge(evaluateBashCommand(args[0], cwd, homeDir, depth + 1, resolveGitPush));
     if (blocked) return blocked;
   }
-  if (bin === "git") { const err = checkGitTokens(args); if (err) return { action: "block", reason: err }; }
+  if (bin === "git") {
+    const blocked = merge(checkGitTokens(args, rawTokens, cwd, homeDir, resolveGitPush));
+    if (blocked) return blocked;
+  }
   if (bin === "killall") return { action: "block", reason: "禁止使用 killall 模糊杀进程，请按启动时记录的 PID 精准 kill。" };
   if (bin === "pkill") {
     for (const a of args) {
@@ -324,7 +412,7 @@ function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, 
         let j = i + 1;
         while (j < args.length && args[j] !== ";" && args[j] !== "+") execTokens.push(args[j++]);
         if (execTokens.length > 0) {
-          const blocked = merge(checkCommandTokens(execTokens, false, cwd, homeDir, depth + 1));
+          const blocked = merge(checkCommandTokens(execTokens, false, cwd, homeDir, depth + 1, resolveGitPush));
           if (blocked) return blocked;
         }
         i = j;
@@ -346,7 +434,7 @@ function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, 
       return { action: "block", reason: "禁止使用 find | xargs grep 搜索代码，请改用 rg。" };
     }
     if (targetTokens.length > 0) {
-      const blocked = merge(checkCommandTokens(targetTokens, false, cwd, homeDir, depth + 1));
+      const blocked = merge(checkCommandTokens(targetTokens, false, cwd, homeDir, depth + 1, resolveGitPush));
       if (blocked) return blocked;
     }
   }
@@ -369,10 +457,17 @@ function checkCommandTokens(rawTokens: string[], sawFind: boolean, cwd: string, 
   return pendingConfirm ?? { action: "allow" };
 }
 
-export function evaluateBashCommand(command: string, cwd = process.cwd(), homeDir = homedir(), depth = 0): ToolCallDecision {
+export function evaluateBashCommand(
+  command: string,
+  cwd = process.cwd(),
+  homeDir = homedir(),
+  depth = 0,
+  resolveGitPush: GitPushResolver = resolveLocalGitPushTarget,
+): ToolCallDecision {
   if (!command.trim() || depth > 4) return { action: "allow" };
   const { pipelines, nested, redirects } = parseShellPipelines(command);
   let pendingConfirm: ToolCallDecision | null = null;
+  let effectiveCwd = cwd;
   const merge = (d: ToolCallDecision): ToolCallDecision | null => {
     if (d.action === "block") return d;
     if (d.action === "confirm" && !pendingConfirm) pendingConfirm = d;
@@ -381,18 +476,26 @@ export function evaluateBashCommand(command: string, cwd = process.cwd(), homeDi
   for (const pipeline of pipelines) {
     let sawFind = false;
     for (const rawTokens of pipeline) {
-      const blocked = merge(checkCommandTokens(rawTokens, sawFind, cwd, homeDir, depth));
+      const blocked = merge(checkCommandTokens(rawTokens, sawFind, effectiveCwd, homeDir, depth, resolveGitPush));
       if (blocked) return blocked;
       const { tokens } = unwrapCommand(rawTokens);
-      if (tokens[0] && posix.basename(tokens[0]) === "find") sawFind = true;
+      const bin = tokens[0] ? posix.basename(tokens[0]) : "";
+      if (bin === "find") sawFind = true;
+      if (bin === "cd" && pipeline.length === 1) {
+        const targetDir = tokens.slice(1).find((a) => a !== "--" && !a.startsWith("-"));
+        if (!targetDir) effectiveCwd = homeDir;
+        else if (targetDir !== "-" && !/[\$`]/.test(targetDir)) {
+          effectiveCwd = resolve(effectiveCwd, expandHomeToken(targetDir, homeDir));
+        }
+      }
     }
   }
   for (const redir of redirects) {
-    const blocked = merge(classifySensitivePath(redir, cwd, homeDir));
+    const blocked = merge(classifySensitivePath(redir, effectiveCwd, homeDir));
     if (blocked) return blocked;
   }
   for (const sub of nested) {
-    const blocked = merge(evaluateBashCommand(sub, cwd, homeDir, depth + 1));
+    const blocked = merge(evaluateBashCommand(sub, effectiveCwd, homeDir, depth + 1, resolveGitPush));
     if (blocked) return blocked;
   }
   return pendingConfirm ?? { action: "allow" };
@@ -403,166 +506,14 @@ export function checkBashCommand(command: string, depth = 0): string | null {
   return dec.action === "block" ? dec.reason : null;
 }
 
-export function evaluateToolCallGuard(toolName: string, input: Record<string, unknown>, cwd: string, homeDir = homedir()): ToolCallDecision {
-  if (toolName === "bash") return evaluateBashCommand(typeof input.command === "string" ? input.command : "", cwd, homeDir);
+export function evaluateToolCallGuard(
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  homeDir = homedir(),
+  resolveGitPush: GitPushResolver = resolveLocalGitPushTarget,
+): ToolCallDecision {
+  if (toolName === "bash") return evaluateBashCommand(typeof input.command === "string" ? input.command : "", cwd, homeDir, 0, resolveGitPush);
   if (PATH_TOOLS.has(toolName) && typeof input.path === "string") return classifySensitivePath(input.path, cwd, homeDir);
   return { action: "allow" };
-}
-
-export function isSourceFile(filePath: string): boolean {
-  return SOURCE_EXTENSIONS.has(extname(filePath).toLowerCase());
-}
-
-function unquoteGitPath(raw: string): string {
-  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
-  const inner = raw.slice(1, -1), bytes: number[] = [];
-  const esc: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
-  for (let i = 0; i < inner.length; i++) {
-    if (inner[i] === "\\" && i + 1 < inner.length) {
-      const n = inner[i + 1];
-      if (n >= "0" && n <= "7") {
-        let oct = n; i++;
-        while (oct.length < 3 && i + 1 < inner.length && inner[i + 1] >= "0" && inner[i + 1] <= "7") oct += inner[++i];
-        bytes.push(parseInt(oct, 8));
-      } else { i++; bytes.push(esc[n] ?? n.charCodeAt(0)); }
-    } else bytes.push(...Buffer.from(inner[i], "utf8"));
-  }
-  return Buffer.from(bytes).toString("utf8");
-}
-
-export function parseGitStatusPorcelain(output: string): { path: string; status: string; deleted: boolean }[] {
-  const results: { path: string; status: string; deleted: boolean }[] = [];
-  for (const rawLine of output.split("\n")) {
-    const line = rawLine.replace(/\r$/, "");
-    if (line.length < 4 || line[2] !== " ") continue;
-    const rawStatus = line.slice(0, 2), rest = line.slice(3);
-    let path = rest;
-    if (/[RC]/.test(rawStatus)) {
-      if (rest.startsWith('"')) {
-        let i = 1;
-        while (i < rest.length && rest[i] !== '"') i += rest[i] === "\\" ? 2 : 1;
-        path = rest.slice(i + 1, i + 5) === " -> " ? rest.slice(i + 5) : rest;
-      } else {
-        const idx = rest.indexOf(" -> ");
-        if (idx !== -1) path = rest.slice(idx + 4);
-      }
-    }
-    results.push({ path: unquoteGitPath(path), status: rawStatus.trim() || rawStatus, deleted: rawStatus.includes("D") });
-  }
-  return results;
-}
-
-export function computeSnapshotHash(cwd: string, files: string[]): string {
-  const hash = createHash("sha256");
-  for (const file of [...new Set(files)].sort()) {
-    try {
-      const buf = readFileSync(resolve(cwd, file));
-      hash.update(`F\0${file}\0${buf.byteLength}\0`);
-      hash.update(buf);
-    } catch {
-      hash.update(`M\0${file}\0`);
-    }
-  }
-  return hash.digest("hex");
-}
-
-export function detectVerifyPlan(
-  cwd: string,
-  changedSourceFiles: string[],
-): { cmd: string; timeoutMs: number; source: "config" | "auto" } | null {
-  if (changedSourceFiles.length === 0) return null;
-  const cfgPath = resolve(cwd, ".pi/verify.json");
-  if (existsSync(cfgPath)) {
-    try {
-      const cfg = JSON.parse(readFileSync(cfgPath, "utf8")) as { cmd?: unknown; timeoutMs?: unknown };
-      if (typeof cfg?.cmd === "string" && cfg.cmd.trim()) {
-        const timeoutMs = typeof cfg.timeoutMs === "number" && Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : 30000;
-        return { cmd: cfg.cmd.trim(), timeoutMs, source: "config" };
-      }
-    } catch { /* ignore */ }
-  }
-  const pkgPath = resolve(cwd, "package.json");
-  if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, unknown> };
-      const pm = existsSync(resolve(cwd, "pnpm-lock.yaml")) ? "pnpm"
-        : existsSync(resolve(cwd, "bun.lockb")) || existsSync(resolve(cwd, "bun.lock")) ? "bun"
-        : existsSync(resolve(cwd, "yarn.lock")) ? "yarn" : "npm";
-      const cmds: string[] = [];
-      if (typeof pkg.scripts?.check === "string" && pkg.scripts.check.trim()) cmds.push(`${pm} run check`);
-      else if (typeof pkg.scripts?.typecheck === "string" && pkg.scripts.typecheck.trim()) cmds.push(`${pm} run typecheck`);
-      if (typeof pkg.scripts?.lint === "string" && pkg.scripts.lint.trim()) cmds.push(`${pm} run lint`);
-      if (cmds.length > 0) return { cmd: cmds.join(" && "), timeoutMs: 30000, source: "auto" };
-    } catch { /* ignore */ }
-  }
-  if (existsSync(resolve(cwd, "Cargo.toml")) && changedSourceFiles.some((f) => f.toLowerCase().endsWith(".rs"))) {
-    return { cmd: "cargo check", timeoutMs: 30000, source: "auto" };
-  }
-  if (["pyproject.toml", "ruff.toml", ".ruff.toml"].some((f) => existsSync(resolve(cwd, f)))) {
-    const pyFiles = changedSourceFiles.filter((f) => f.toLowerCase().endsWith(".py") && existsSync(resolve(cwd, f)));
-    if (pyFiles.length > 0) {
-      return { cmd: `ruff check ${pyFiles.map((p) => `'${p.replace(/'/g, "'\\''")}'`).join(" ")}`, timeoutMs: 30000, source: "auto" };
-    }
-  }
-  if (existsSync(resolve(cwd, "go.mod")) && changedSourceFiles.some((f) => f.toLowerCase().endsWith(".go"))) {
-    return { cmd: "go vet ./...", timeoutMs: 30000, source: "auto" };
-  }
-  return null;
-}
-
-export function isVerifyCommandSatisfied(bashCommand: string, verifyCmd: string, cwd: string): boolean {
-  const cmd = bashCommand.trim();
-  const target = verifyCmd.trim();
-  if (!cmd || !target) return false;
-  if (cmd === target) return true;
-  const targetParts = target.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
-  const cmdParts = cmd.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
-  if (targetParts.length > 0 && targetParts.every((part) => cmdParts.includes(part))) return true;
-  const pkgPath = resolve(cwd, "package.json");
-  if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, unknown> };
-      const testScript = typeof pkg.scripts?.test === "string" ? pkg.scripts.test : "";
-      if (testScript && /^(npm|pnpm|bun|yarn)\s+(?:run\s+)?test(?:\s|$)/.test(cmd)) {
-        const testParts = testScript.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
-        if (targetParts.every((part) => testParts.includes(part))) return true;
-      }
-    } catch { /* ignore */ }
-  }
-  return false;
-}
-
-const isCommentLine = (line: string): boolean => {
-  const t = line.trimStart();
-  return t.startsWith("//") || t.startsWith("/*") || t.startsWith("* ") || t === "*" || (t.startsWith("#") && !t.startsWith("#[") && !t.startsWith("#!["));
-};
-
-export function analyzeEditVolume(filePath: string, content: string, addedText?: string, removedText?: string): string | null {
-  const split = (s: string) => (s ? s.replace(/\r?\n$/, "").split(/\r?\n/) : []);
-  const warnings: string[] = [];
-  const totalLines = split(content).length;
-  if (totalLines > 600) warnings.push(`文件 ${filePath} 当前共 ${totalLines} 行（超过 600 行），建议精简拆分。`);
-  if (addedText && !DOC_EXTENSIONS.has(extname(filePath).toLowerCase())) {
-    const addedLines = split(addedText);
-    const removedLines = removedText ? split(removedText) : [];
-    const netAdded = addedLines.length - removedLines.length;
-    const netComments = addedLines.filter(isCommentLine).length - removedLines.filter(isCommentLine).length;
-    if (netAdded >= 15 && netComments / netAdded > 0.5) {
-      warnings.push(`本次向 ${filePath} 净增 ${netAdded} 行，其中注释净增 ${netComments} 行（超过 50%），请避免冗余注释。`);
-    }
-  }
-  return warnings.length > 0 ? `[护栏提醒] ${warnings.join(" ")}` : null;
-}
-
-export function normalizeErrorSignature(output: string): string {
-  return output
-    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<TIME>")
-    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "<TIME>")
-    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min|mins)\b/gi, "<DUR>")
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .join("\n")
-    .trim();
 }

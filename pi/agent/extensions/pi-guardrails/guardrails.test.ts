@@ -31,18 +31,17 @@ function initGitRepo(dir: string): void {
 test("checkBashCommand 拦截违规命令并放行合法操作", () => {
   assert.match(checkBashCommand("git commit --no-verify -m 'feat：测试'") ?? "", /no-verify/);
   assert.match(checkBashCommand("git commit -n -m 'feat：测试'") ?? "", /no-verify/);
-  assert.match(checkBashCommand("git push origin main") ?? "", /main/);
-  assert.match(checkBashCommand("git push -f origin HEAD:master") ?? "", /master/);
   assert.match(checkBashCommand('git commit -m "feat: english colon"') ?? "", /全角冒号/);
   assert.match(checkBashCommand('git commit -m "feat：english only"') ?? "", /中文/);
   assert.match(checkBashCommand("pkill -f vite") ?? "", /pkill -f/);
   assert.match(checkBashCommand("killall node") ?? "", /killall/);
   assert.match(checkBashCommand("grep -rn foo src/") ?? "", /rg/);
   assert.match(checkBashCommand("find src -name '*.ts' | xargs grep foo") ?? "", /rg/);
-  assert.match(checkBashCommand('bash -lc "git push origin main"') ?? "", /main/);
+  assert.match(checkBashCommand('bash -lc "pkill -f vite"') ?? "", /pkill -f/);
 
   assert.equal(checkBashCommand('git commit -m "feat：增加护栏校验规则"'), null);
   assert.equal(checkBashCommand('git commit -am "fix：修复未跟踪文件哈希"'), null);
+  assert.equal(checkBashCommand("git push origin main"), null);
   assert.equal(checkBashCommand("git push -u origin feat/guardrails"), null);
   assert.equal(checkBashCommand("rg -n foo src/"), null);
   assert.equal(checkBashCommand("kill -TERM 12345"), null);
@@ -215,6 +214,62 @@ test("evaluateToolCallGuard 安全规则：rm/auth 硬拦、env/ssh/sudo 确认�
   assert.equal(guard("bash", { command: "sudo -n true" }).action, "confirm");
 });
 
+test("evaluateToolCallGuard 精准区分 Codeup 推送确认与 GitHub 推送放行（含裸 push、cd、-C）", () => {
+  const codeupRepo = makeTempDir("guardrails-codeup-");
+  const githubRepo = makeTempDir("guardrails-github-");
+  try {
+    initGitRepo(codeupRepo);
+    execFileSync("git", ["remote", "add", "origin", "git@codeup.aliyun.com:org/work-app.git"], { cwd: codeupRepo });
+    execFileSync("git", ["checkout", "-b", "feat/demo"], { cwd: codeupRepo, stdio: "ignore" });
+
+    initGitRepo(githubRepo);
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/tester/demo.git"], { cwd: githubRepo });
+    execFileSync("git", ["checkout", "-b", "main"], { cwd: githubRepo, stdio: "ignore" });
+
+    // Codeup 仓库：裸 push、显式分支、cd 切入、-C 指定、子 shell、直写 URL 全弹确认
+    for (const [cwd, cmd] of [
+      [codeupRepo, "git push"],
+      [codeupRepo, "git push origin feat/demo"],
+      [codeupRepo, "git push -u origin main"],
+      [codeupRepo, "bash -c 'git push'"],
+      [githubRepo, `cd ${codeupRepo} && git push`],
+      [githubRepo, `git -C ${codeupRepo} push origin feat/demo`],
+      [githubRepo, "git push https://codeup.aliyun.com/org/work-app.git feat/x"],
+    ] as Array<[string, string]>) {
+      const dec = evaluateToolCallGuard("bash", { command: cmd }, cwd, "/fake-home/tester");
+      assert.equal(dec.action, "confirm", `expected confirm for Codeup: ${cmd}`);
+      assert.match(dec.title, /Codeup/);
+      assert.match(dec.message, /codeup\.aliyun\.com/);
+    }
+
+    // Codeup 裸 push 弹窗里能显示当前分支名
+    const bareDec = evaluateToolCallGuard("bash", { command: "git push" }, codeupRepo, "/fake-home/tester");
+    assert.equal(bareDec.action, "confirm");
+    assert.match(bareDec.message, /feat\/demo/);
+
+    // Codeup --dry-run 放行
+    assert.equal(evaluateToolCallGuard("bash", { command: "git push --dry-run" }, codeupRepo, "/fake-home/tester").action, "allow");
+    assert.equal(evaluateToolCallGuard("bash", { command: "git push -n origin feat/demo" }, codeupRepo, "/fake-home/tester").action, "allow");
+
+    // GitHub 仓库：推 main、裸 push、强制推全放行
+    for (const cmd of [
+      "git push",
+      "git push origin main",
+      "git push -u origin main",
+      `git -C ${githubRepo} push origin main`,
+    ]) {
+      assert.equal(
+        evaluateToolCallGuard("bash", { command: cmd }, githubRepo, "/fake-home/tester").action,
+        "allow",
+        `expected allow for GitHub: ${cmd}`,
+      );
+    }
+  } finally {
+    rmSync(codeupRepo, { recursive: true, force: true });
+    rmSync(githubRepo, { recursive: true, force: true });
+  }
+});
+
 test("piGuardrails 端到端确认交互：主会话同意/拒绝与无 UI 子代理自动拦回", async () => {
   const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any> | any>>();
   const mockPi = {
@@ -323,7 +378,7 @@ test("piGuardrails 端到端状态机：bash 改未跟踪新文件触发打回�
     await emit("session_start", { type: "session_start", reason: "startup" });
     await emit("input", { type: "input", text: "用 bash 写个脚本", source: "interactive" });
 
-    const blocked = await emit("tool_call", { type: "tool_call", toolCallId: "t0", toolName: "bash", input: { command: "git push origin main" } });
+    const blocked = await emit("tool_call", { type: "tool_call", toolCallId: "t0", toolName: "bash", input: { command: "pkill -f vite" } });
     assert.equal(blocked.block, true);
 
     await emit("tool_call", { type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "echo 'const x = ;' > bad.mjs" } });
