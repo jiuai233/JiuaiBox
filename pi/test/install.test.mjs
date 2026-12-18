@@ -60,7 +60,7 @@ test('恢复内置扩展，保留原始源码并备份已有副本', t => {
     readFileSync(join(agent, 'extensions/file-links.ts'), 'utf8'),
     readFileSync(join(root, 'agent/extensions/file-links.ts'), 'utf8')
   );
-  for (const file of ['package.json', 'index.ts', 'logic.ts', 'guardrails.test.ts']) {
+  for (const file of ['package.json', 'index.ts', 'logic.ts', 'verify.ts', 'guardrails.test.ts']) {
     assert.equal(
       readFileSync(join(agent, guardrails, file), 'utf8'),
       readFileSync(join(root, 'agent', guardrails, file), 'utf8')
